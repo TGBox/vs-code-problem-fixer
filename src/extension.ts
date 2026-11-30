@@ -10,6 +10,12 @@ import {
     isPythonTypecastDiagnostic,
     PythonTypecastTarget
 } from './pythonTypecastFixes';
+import {
+    extractTableStyleFromDiagnostic,
+    formatMarkdownTablesInText,
+    isMarkdownTableStyleDiagnostic,
+    MarkdownTableDiagnosticTarget
+} from './markdownTableFixes';
 
 /**
  * Interface zur Speicherung eines Dateizustands vor der Änderung (für das Undo-System)
@@ -357,10 +363,26 @@ function getAllOpenTextDocumentUris(): vscode.Uri[] {
  * 3. MD025: Multiple top-level headings in the same document (ab der 2. `# ` Überschrift ein `#` ergänzen -> `## `)
  * 4. Fehlende Top-Level-Überschrift: Dateiname (ohne Endung, 1. Buchstabe groß) als `# Titel` einfügen
  * 5. Text direkt unter einer Tabelle (ohne Leerzeile): Leerzeile einfügen (MD055/MD056/MD058)
+ * 6. MD060: Tabellen-Spaltenformatierung (aligned / compact / tight) automatisch ausrichten
  */
 async function applyCustomMarkdownFixes(document: vscode.TextDocument): Promise<boolean> {
     const originalText = document.getText();
-    const updatedText = processCustomMarkdownRules(originalText, getHeadingTitleFromUri(document.uri));
+    let updatedText = processCustomMarkdownRules(originalText, getHeadingTitleFromUri(document.uri));
+
+    const alignTables = vscode.workspace.getConfiguration('autoFixAll.markdown').get<boolean>('alignTables', true);
+    if (alignTables) {
+        // Nur solange sich die Zeilennummern noch nicht verschoben haben, Diagnosen direkt zuordnen;
+        // bei verschobenen Zeilen richtet formatMarkdownTablesInText fehlerhafte Tabellen automatisch aus.
+        const effectiveTargets: MarkdownTableDiagnosticTarget[] = updatedText === originalText
+            ? vscode.languages.getDiagnostics(document.uri)
+                .filter(isMarkdownTableStyleDiagnostic)
+                .map(d => ({
+                    line: d.range.start.line,
+                    style: extractTableStyleFromDiagnostic(d.message)
+                }))
+            : [];
+        updatedText = formatMarkdownTablesInText(updatedText, effectiveTargets).text;
+    }
 
     if (updatedText === originalText) {
         return false;

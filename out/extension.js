@@ -6,6 +6,7 @@ const vscode = require("vscode");
 const pythonIdentityFixes_1 = require("./pythonIdentityFixes");
 const aiFormatFixers_1 = require("./aiFormatFixers");
 const pythonTypecastFixes_1 = require("./pythonTypecastFixes");
+const markdownTableFixes_1 = require("./markdownTableFixes");
 /**
  * Globaler Stack für Rückgängig-Operationen (speichert Snapshots pro Durchlauf)
  */
@@ -277,10 +278,25 @@ function getAllOpenTextDocumentUris() {
  * 3. MD025: Multiple top-level headings in the same document (ab der 2. `# ` Überschrift ein `#` ergänzen -> `## `)
  * 4. Fehlende Top-Level-Überschrift: Dateiname (ohne Endung, 1. Buchstabe groß) als `# Titel` einfügen
  * 5. Text direkt unter einer Tabelle (ohne Leerzeile): Leerzeile einfügen (MD055/MD056/MD058)
+ * 6. MD060: Tabellen-Spaltenformatierung (aligned / compact / tight) automatisch ausrichten
  */
 async function applyCustomMarkdownFixes(document) {
     const originalText = document.getText();
-    const updatedText = processCustomMarkdownRules(originalText, getHeadingTitleFromUri(document.uri));
+    let updatedText = processCustomMarkdownRules(originalText, getHeadingTitleFromUri(document.uri));
+    const alignTables = vscode.workspace.getConfiguration('autoFixAll.markdown').get('alignTables', true);
+    if (alignTables) {
+        // Nur solange sich die Zeilennummern noch nicht verschoben haben, Diagnosen direkt zuordnen;
+        // bei verschobenen Zeilen richtet formatMarkdownTablesInText fehlerhafte Tabellen automatisch aus.
+        const effectiveTargets = updatedText === originalText
+            ? vscode.languages.getDiagnostics(document.uri)
+                .filter(markdownTableFixes_1.isMarkdownTableStyleDiagnostic)
+                .map(d => ({
+                line: d.range.start.line,
+                style: (0, markdownTableFixes_1.extractTableStyleFromDiagnostic)(d.message)
+            }))
+            : [];
+        updatedText = (0, markdownTableFixes_1.formatMarkdownTablesInText)(updatedText, effectiveTargets).text;
+    }
     if (updatedText === originalText) {
         return false;
     }
