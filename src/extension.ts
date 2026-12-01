@@ -16,6 +16,7 @@ import {
     isMarkdownTableStyleDiagnostic,
     MarkdownTableDiagnosticTarget
 } from './markdownTableFixes';
+import { fixMarkdownHeadingStructure } from './markdownHeadingFixes';
 
 /**
  * Interface zur Speicherung eines Dateizustands vor der Änderung (für das Undo-System)
@@ -136,8 +137,8 @@ async function runAutoFixOnAllOpenFiles(): Promise<void> {
 
                     // Schritt B: Spezielle eigene Regeln für Markdown-Dateien anwenden:
                     // - MD040: Codeblöcke ohne Sprache (Baumstruktur -> text, Befehle -> bash)
-                    // - MD036: Emphasis used as heading (**Titel** -> ## **Titel**)
-                    // - MD025: Doppelte Top-Level-Überschriften (# Titel -> ## Titel ab der 2. H1)
+                    // - MD001 / MD025: Überschriften-Hierarchie strukturerhaltend korrigieren
+                    //   (Abschnitte wandern immer samt Unterabschnitten, Titel bleiben unverändert)
                     // - Fehlende H1: Dateiname (ohne Endung, erster Buchstabe groß) als '# Titel' einfügen
                     if (isMarkdown) {
                         await applyCustomMarkdownFixes(document);
@@ -359,8 +360,8 @@ function getAllOpenTextDocumentUris(): vscode.Uri[] {
 /**
  * Analysiert ein Markdown-Dokument und behebt spezielle KI/Agenten-Markdown-Fehler:
  * 1. MD040: Codeblöcke ohne Sprachkennzeichnung (`text` bei Bäumen, `bash` bei Konsolenbefehlen)
- * 2. MD036: Emphasis used instead of a heading (`## ` vor alleinstehende fett/kursiv Zeilen setzen)
- * 3. MD025: Multiple top-level headings in the same document (ab der 2. `# ` Überschrift ein `#` ergänzen -> `## `)
+ * 2. (entfernt) MD036 wird bewusst nicht mehr automatisch behoben, da es neue Gliederungsebenen erzeugt
+ * 3. MD001 / MD025: Überschriften-Hierarchie strukturerhaltend korrigieren (siehe markdownHeadingFixes.ts)
  * 4. Fehlende Top-Level-Überschrift: Dateiname (ohne Endung, 1. Buchstabe groß) als `# Titel` einfügen
  * 5. Text direkt unter einer Tabelle (ohne Leerzeile): Leerzeile einfügen (MD055/MD056/MD058)
  * 6. MD060: Tabellen-Spaltenformatierung (aligned / compact / tight) automatisch ausrichten
@@ -515,10 +516,8 @@ function getHeadingTitleFromUri(uri: vscode.Uri): string | undefined {
  * Parst Zeilen eines Markdown-Texts und behebt:
  * - MD040: Codeblöcke ohne Sprache (Baumstruktur -> text, Befehle -> bash)
  * - MD031: Codeblöcke ohne umgebende Leerzeilen
- * - MD025: Doppelte Top-Level-Überschriften (# -> ## ab der 2. H1)
- * - MD001: Ungültige Heading-Inkremente (z.B. Sprung von H1 auf H4)
- * - MD024: Doppelte und leere Überschriften (z.B. '####' ohne Text oder mehrfache identische Titel)
- * - MD036: Emphasis als Überschrift
+ * - MD001 / MD025: Überschriften-Hierarchie strukturerhaltend (siehe markdownHeadingFixes.ts)
+ * - Leere Überschriften (z.B. '####' ohne Text)
  * - MD033: Inline-HTML-Pseudo-Tags (z.B. unmaskiertes <undefined>, <T> im Fließtext)
  * - MD046 / MD003: Nicht eingefasste Diff- / Git-Konflikt- / SEARCH/REPLACE-Blöcke (<<<<<<< ... >>>>>>>)
  * - MD009: Unnötige trailing spaces
@@ -552,10 +551,6 @@ function processCustomMarkdownRules(markdownText: string, headingTitle?: string)
     let blockLines: string[] = [];
 
     let inYamlFrontMatter = false;
-    let frontMatterEndIndex = -1;
-    let seenTopLevelHeading = false;
-    let prevHeadingLevel = 0;
-    const seenHeadingsCount = new Map<string, number>();
 
     let inTable = false;
 
@@ -582,19 +577,15 @@ function processCustomMarkdownRules(markdownText: string, headingTitle?: string)
     for (let i = 0; i < lines.length; i++) {
         let line = lines[i];
 
-        // 0. YAML Front-Matter am Dateianfang überspringen (und auf title: prüfen)
+        // 0. YAML Front-Matter am Dateianfang überspringen
         if (i === 0 && line.trim() === '---') {
             inYamlFrontMatter = true;
             output.push(line);
             continue;
         }
         if (inYamlFrontMatter) {
-            if (/^title\s*:/i.test(line.trim())) {
-                seenTopLevelHeading = true;
-            }
             if (line.trim() === '---' || line.trim() === '...') {
                 inYamlFrontMatter = false;
-                frontMatterEndIndex = output.length;
             }
             output.push(line);
             continue;
@@ -680,75 +671,12 @@ function processCustomMarkdownRules(markdownText: string, headingTitle?: string)
         line = line.replace(/^\s*#{1,6}\s+(\d+\.\s+.*)$/, '$1');
         line = line.replace(/^\s*#{1,6}\s+(>.*)$/, '$1');
 
-        // Überschriften-Logik: MD025, MD001, MD024
+        // Überschriften: Ebene und Titel bleiben hier unverändert (die Hierarchie wird nach der
+        // Schleife strukturerhaltend korrigiert). Nur Leerraum nach den '#' und am Zeilenende normalisieren.
         const headingMatch = line.match(/^(\s*)(#{1,6})(\s+.*)$/);
         if (headingMatch) {
-            const indent = headingMatch[1];
-            let level = headingMatch[2].length;
-            let title = headingMatch[3].trim();
-
-            // MD025: Mehrfache H1 ab der zweiten in H2 umwandeln
-            if (level === 1) {
-                if (!seenTopLevelHeading) {
-                    seenTopLevelHeading = true;
-                } else {
-                    level = 2;
-                }
-            }
-
-            // MD001: Erste Überschrift muss H1 sein (oder H2 falls schon eine da ist),
-            // danach darf die Ebene um maximal 1 ansteigen
-            if (prevHeadingLevel === 0) {
-                if (!seenTopLevelHeading) {
-                    level = 1;
-                    seenTopLevelHeading = true;
-                } else {
-                    level = Math.min(level, 2);
-                }
-            } else if (level > prevHeadingLevel + 1) {
-                level = prevHeadingLevel + 1;
-            }
-            prevHeadingLevel = level;
-
-            // MD024: Doppelte Überschriftstitel eindeutig nummerieren
-            const normalizedTitle = title.toLowerCase();
-            const count = (seenHeadingsCount.get(normalizedTitle) || 0) + 1;
-            seenHeadingsCount.set(normalizedTitle, count);
-
-            if (count > 1) {
-                title = `${title} (${count})`;
-            }
-
-            line = `${indent}${'#'.repeat(level)} ${title}`;
-            output.push(line);
+            output.push(`${headingMatch[1]}${headingMatch[2]} ${headingMatch[3].trim()}`);
             continue;
-        }
-
-        // Setext-H1 (Textzeile, darunter "====")
-        if (/^\s*=+\s*$/.test(line) && output.length > 0 && output[output.length - 1].trim() !== '' && output.length - 1 > frontMatterEndIndex) {
-            seenTopLevelHeading = true;
-            prevHeadingLevel = 1;
-            output.push(line);
-            continue;
-        }
-
-        // MD036: Emphasis used instead of a heading
-        const prevLineEmpty = (output.length === 0) || (output[output.length - 1].trim() === '');
-        const nextLineEmpty = (i === lines.length - 1) || (lines[i + 1].trim() === '');
-        if (prevLineEmpty && nextLineEmpty) {
-            const emphasisHeadingMatch = line.match(/^(\s*)(\*\*|__|\*|_)(?!\s)(.+?)(?<!\s)\2\s*$/);
-            if (emphasisHeadingMatch) {
-                const innerText = emphasisHeadingMatch[3].trim();
-                const endsWithPunctuation = /[.,!?:;]$/.test(innerText);
-                const marker = emphasisHeadingMatch[2];
-                const isSingleEmphasisSpan = !innerText.includes(marker);
-
-                if (!endsWithPunctuation && isSingleEmphasisSpan) {
-                    let level = prevHeadingLevel > 0 ? Math.min(prevHeadingLevel + 1, 2) : 2;
-                    prevHeadingLevel = level;
-                    line = `${emphasisHeadingMatch[1]}${'#'.repeat(level)} ${line.trim()}`;
-                }
-            }
         }
 
         // MD033: Non-HTML angle bracket pseudo-tags in prose (z.B. <undefined>, <T>)
@@ -775,17 +703,8 @@ function processCustomMarkdownRules(markdownText: string, headingTitle?: string)
         output.push(line);
     }
 
-    // Fehlende Top-Level-Überschrift am Dateianfang ergänzen
-    if (!seenTopLevelHeading && !inYamlFrontMatter && headingTitle) {
-        const head = output.slice(0, frontMatterEndIndex + 1);
-        const rest = output.slice(frontMatterEndIndex + 1);
-        while (rest.length > 0 && rest[0].trim() === '') {
-            rest.shift();
-        }
-        return [...head, `# ${headingTitle}`, '', ...rest].join(lineBreak);
-    }
-
-    return output.join(lineBreak);
+    // MD001 / MD025 strukturerhaltend korrigieren und ggf. fehlende Top-Level-Überschrift ergänzen
+    return fixMarkdownHeadingStructure(output, headingTitle).join(lineBreak);
 }
 
 /**
